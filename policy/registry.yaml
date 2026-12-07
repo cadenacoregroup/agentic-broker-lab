@@ -1,5 +1,6 @@
 # The "may ever" layer: identity-based ceilings.
-# In Phase 3 this is replaced by Entra Agent ID + access packages.
+# In Phase 3 this is replaced by directory-native agent identities and
+# governed entitlements with named sponsors.
 agents:
   invoice-agent-01:
     sponsor: maria@cadenacore.dev

@@ -1,6 +1,7 @@
 """Mock IdP: mints identity tokens for users and agents.
-Phase 1 replaces this file entirely with real Entra ID sign-in and
-service-principal tokens; nothing downstream should need to change."""
+Phase 1 replaces this file entirely with a production identity provider:
+OIDC sign-in for users, registered-client tokens for agents; nothing
+downstream should need to change."""
 import time, jwt, sys, os
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from common.config import IDP_SECRET, IDP_ISSUER

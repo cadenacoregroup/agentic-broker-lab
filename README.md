@@ -33,8 +33,9 @@ every log line.
   every decision → audit/audit.jsonl
 ```
 
-Phase 0 mocks the IdP (`idp/issue.py`). Phase 1 swaps it for Entra ID
-(JWKS validation + on-behalf-of token exchange) — nothing downstream changes.
+Phase 0 mocks the IdP (`idp/issue.py`). Phase 1 swaps it for a production
+identity provider (OIDC sign-in, JWKS validation, RFC 8693 token exchange) —
+nothing downstream changes.
 
 ## Quickstart
 
@@ -97,12 +98,14 @@ is the person the agent acts for, `act` names the agent, and `client_id` and
 
 ## Roadmap
 
-- **Phase 1** — real identities: Entra ID sign-in, agent as service principal,
-  OBO/token exchange in `_mint`.
+- **Phase 1** — a production identity provider: OIDC sign-in, JWKS
+  validation, the agent as a registered client, and RFC 8693 token exchange
+  in `_mint`.
 - **Phase 2** — delegation-chain hop (sub-agent receives the intersection of
   its parent's grant), divergence detection + revocation of live grants.
-- **Phase 3** — governance plane: Entra Agent ID + access packages as the
-  "may ever" ceiling; publish alongside the "Anatomy of an Identity Broker" essay.
+- **Phase 3** — a governance plane: directory-native agent identities and
+  governed entitlements with named sponsors as the "may ever" ceiling; publish
+  alongside the "Anatomy of an Identity Broker" essay.
 
 *Deliberately not production-grade: one scenario, one resource, shapes over
 robustness. HS256 shared secrets stand in for JWKS; a dict stands in for a
