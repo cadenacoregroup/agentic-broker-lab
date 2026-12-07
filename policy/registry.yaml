@@ -6,6 +6,15 @@ agents:
     sponsor: maria@cadenacore.dev
     allowed_task_classes: [invoice_analysis, ledger_posting]
     resource_ceiling: ["erp/invoices:read", "erp/ledger:post"]
+  report-agent-02:
+    sponsor: maria@cadenacore.dev
+    allowed_task_classes: [invoice_analysis]
+    resource_ceiling: ["erp/invoices:read"]
+  nightly-scheduler:
+    sponsor: maria@cadenacore.dev
+    scheduler: true   # designated scheduler: its tasks are "schedule"
+    allowed_task_classes: [invoice_analysis]
+    resource_ceiling: ["erp/invoices:read"]
 users:
   maria@cadenacore.dev:
     rights: ["erp/invoices:read", "erp/ledger:post"]

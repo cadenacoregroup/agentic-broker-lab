@@ -6,9 +6,11 @@ task_classes:
     description: Read and analyze invoices for a declared period
     grants: ["erp/invoices:read"]
     ttl_seconds: 600
+    max_task_age_seconds: 1800   # no continuation after this
     approval_required: false
   ledger_posting:
     description: Post a ledger entry (irreversible verb)
     grants: ["erp/ledger:post"]
     ttl_seconds: 300
+    max_task_age_seconds: 600
     approval_required: true   # human-in-the-loop gate

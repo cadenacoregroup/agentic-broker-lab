@@ -54,13 +54,17 @@ pytest                     # policy and broker tests
 
 1. **Happy path** — agent declares `invoice_analysis`, receives a 10-minute
    read-only grant, calls the ERP. The response names the agent *and* the
-   human it acted for.
+   human it acted for. The same work is then run three more ways: with Maria
+   signing in at the broker (`human`), by the nightly scheduler (`schedule`),
+   and continued by a second agent through token exchange (same `txn`).
 2. **Boundaries** — undeclared task class: denied at the broker. Legitimate
    token used outside its scope: denied at the resource. A delegator without
-   the underlying right: denied by empty intersection.
+   the underlying right: denied by empty intersection. A token that only
+   names Maria cannot approve a held request.
 3. **The irreversible verb** — `ledger_posting` parks as `pending_approval`;
-   only the delegating human can release it; the grant that results is still
-   scoped and short-lived.
+   only the delegating human, signing in at the broker for that request, can
+   release it; the agent collects a grant that is still scoped and
+   short-lived, and the ERP accepts the posting because the task is `human`.
 
 ## task_basis (called `initiated_by` in the paper)
 
@@ -88,8 +92,38 @@ paper describes, tagged `paper-v1.0`, the agent declared the value and
 - The name changed because an issuer can observe a person's part in creating
   a task, but not who decided the work should happen (section 3.2).
 
-The broker does not yet have a step in which a person interacts with it, or
-a scheduler identity, so every task it creates is `agent` (section 4.2.3).
+How the broker determines the value (section 4.2):
+
+- `human`: the person signed in at the broker for this request. The agent
+  asks the broker to hold the request (`interact`, or any task class that
+  needs approval); the person opens `/approve/{id}`, sees what is asked, and
+  signs in for that request; the agent then collects the token. A token
+  that only names the person is not enough: the sign-in must be made for
+  this request and after it started (section 4.2.1). The task is created
+  when the person approves, so the approval is part of creating it
+  (section 3.2).
+- `schedule`: the requester is a scheduler the registry designates
+  (`nightly-scheduler`, section 4.2.2).
+- `agent`: any other authenticated requester, including an agent acting on
+  a standing delegation (section 4.2.3).
+
+In Phase 0 the demo script produces Maria's sign-in itself, because every
+process can use the mock IdP. The shape is the draft's; the assurance comes
+with a production identity provider in Phase 1.
+
+`/exchange` lets another agent continue a task (section 5). It is a
+continuation only if the presented token carries the task's `txn`, the task
+is within its maximum age (`max_task_age_seconds` in the catalog, section
+4.5), the request stays within the task's authority, and the requester is
+not a scheduler. A continuation keeps `txn` and the value and nests the new
+agent in `act`; scope and lifetime only narrow. Anything else is a new task
+with a value of its own, which cannot be `human` (sections 5.4, 5.5).
+
+The ERP reads `task_basis` only from a token that also has `txn`, treats an
+absent or unknown value as not `human`, and uses it for one rule that only
+refuses: a ledger posting needs a `human` task (sections 6, 6.1). It records
+every access decision with the value and `txn` (section 8). The value is
+never an input to the grant computation in `broker/policy.py`.
 
 The token also follows the draft's examples (Appendix A) and RFC 8693: `sub`
 is the person the agent acts for, `act` names the agent, and `client_id` and
