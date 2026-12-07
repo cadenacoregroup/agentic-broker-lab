@@ -18,6 +18,7 @@ for line in open(AUDIT_LOG):
         detail = f"scope={' '.join(e.get('scope', []))} ttl={e.get('ttl','-')}s"
     chain = f"{e.get('delegator','?')} -> {e.get('agent','?')}" \
         if e.get("agent") else ""
-    prov = f" via:{e['initiated_by']}" if e.get("initiated_by") else ""
-    print(f"{e['ts']}  {icon}  {e.get('task_class', e.get('task_id',''))}"
-          f"{prov}  {chain}  {detail}")
+    basis = f" via:{e['task_basis']}" if e.get("task_basis") else " via:none"
+    txn = f" txn:{e['txn'][:8]}" if e.get("txn") else " txn:-"
+    print(f"{e['ts']}  {icon}  {e.get('task_class', '')}"
+          f"{basis}{txn}  {chain}  {detail}")

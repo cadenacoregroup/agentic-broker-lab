@@ -1,4 +1,4 @@
-import os, sys
+import inspect, os, sys
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from broker.policy import evaluate
 
@@ -22,9 +22,8 @@ def test_irreversible_verb_requires_approval():
     assert d["decision"] == "allow"
     assert d["approval_required"] is True
 
-
-def test_initiation_provenance_is_policy_visible():
-    # provenance doesn't change the intersection today, but it must be
-    # available for risk-tiering (e.g., scheduled irreversible verbs)
-    d = evaluate("invoice-agent-01", "maria@cadenacore.dev", "invoice_analysis")
-    assert d["decision"] == "allow"  # placeholder: provenance rules land in Phase 2
+def test_task_basis_is_not_an_input_to_the_grant():
+    # The value is determined by the broker and used downstream only to
+    # restrict; it never enters the intersection.
+    assert list(inspect.signature(evaluate).parameters) == \
+        ["agent_id", "delegator", "task_class"]

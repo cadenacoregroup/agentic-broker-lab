@@ -46,7 +46,7 @@ uvicorn broker.main:app --port 8001 &
 uvicorn erp.main:app --port 8002 &
 python agent/demo.py       # runs all three acts
 python audit/view.py       # the attribution chain
-pytest                     # policy unit tests
+pytest                     # policy and broker tests
 ```
 
 ## The three acts
@@ -61,14 +61,39 @@ pytest                     # policy unit tests
    only the delegating human can release it; the grant that results is still
    scoped and short-lived.
 
-## Initiation provenance
+## task_basis (called `initiated_by` in the paper)
 
-Every grant records **how the task came to exist** — `initiated_by: human |
-schedule | agent` — as a first-class claim in the minted token and a field in
-the audit log. A 2 a.m. action running on a standing schedule and one spawned
-mid-chain by another agent deserve different scrutiny even with identical
-scopes. Phase 2 risk-tiering keys off this (e.g., scheduled or agent-spawned
-irreversible verbs always require approval).
+Every token the broker mints carries two claims from the Internet-Draft
+[draft-cadena-oauth-task-basis-00](https://datatracker.ietf.org/doc/draft-cadena-oauth-task-basis/00/):
+
+- `txn` identifies the task. The broker assigns it and keeps a record of the
+  task: identifier, value, task authority and creation time (draft sections
+  3.3 and 4.1).
+- `task_basis` states the basis on which the broker created the task:
+  `human`, `schedule` or `agent` (section 3.1).
+
+Both are also written on every audit line. A denied request creates no task,
+so its line has `"txn": null`; the value the broker determined is still there
+(section 8).
+
+The paper (section 7.5) called this claim `initiated_by`. At the commit the
+paper describes, tagged `paper-v1.0`, the agent declared the value and
+`human` was the default. The draft changed the name and who sets the value:
+
+- The broker determines the value from what it observed. It never takes it
+  from what the agent says about its own task, and there is no default
+  (sections 4.2 to 4.4). A task declaration that carries `task_basis`,
+  `initiated_by` or a task identifier is refused.
+- The name changed because an issuer can observe a person's part in creating
+  a task, but not who decided the work should happen (section 3.2).
+
+The broker does not yet have a step in which a person interacts with it, or
+a scheduler identity, so every task it creates is `agent` (section 4.2.3).
+
+The token also follows the draft's examples (Appendix A) and RFC 8693: `sub`
+is the person the agent acts for, `act` names the agent, and `client_id` and
+`jti` are present. At `paper-v1.0` the agent was in `sub` and the person in
+`act`.
 
 ## Roadmap
 

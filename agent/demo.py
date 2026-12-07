@@ -1,7 +1,7 @@
 """The demo agent: three acts. Phase 0 uses a scripted planner;
 swap in a real LLM later — the authorization flow doesn't change."""
-import os, sys, uuid
-import httpx
+import os, sys
+import httpx, jwt
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from common.config import BROKER_URL, ERP_URL
@@ -10,10 +10,16 @@ from idp.issue import user_token, agent_token
 MARIA = user_token("maria@cadenacore.dev")
 AGENT = agent_token("invoice-agent-01")
 
-def declare(task_class, task_id=None, initiated_by="human"):
-    return {"task_id": task_id or f"task-{uuid.uuid4().hex[:6]}",
-            "task_class": task_class, "params": {},
-            "initiated_by": initiated_by}
+def declare(task_class):
+    # The agent names the work. It does not name the task (the broker assigns
+    # txn) or say how the task came to exist (the broker determines task_basis).
+    return {"task_class": task_class, "params": {}}
+
+def peek(token):
+    # Display only: read the claims without verifying them.
+    c = jwt.decode(token, options={"verify_signature": False})
+    return (f"sub={c['sub']} act={c['act']['sub']} "
+            f"txn={c['txn'][:8]} task_basis={c['task_basis']}")
 
 def grant(decl, delegation=MARIA):
     return httpx.post(f"{BROKER_URL}/grant", json=decl,
@@ -30,6 +36,7 @@ r = grant(decl)
 print(f"[broker] grant: {r.status_code} scope={r.json().get('scope')} "
       f"ttl={r.json().get('expires_in')}s")
 token = r.json()["access_token"]
+print(f"[token]  {peek(token)}")
 r = httpx.get(f"{ERP_URL}/invoices", params={"quarter": "Q2"},
               headers={"Authorization": f"Bearer {token}"})
 body = r.json()
@@ -37,11 +44,11 @@ print(f"[erp]    {r.status_code} — {len(body['invoices'])} invoices; "
       f"served to agent={body['served_to']['agent']} "
       f"on_behalf_of={body['served_to']['on_behalf_of']}")
 
-# Same task class, different provenance: a scheduled nightly run.
-# Identical scope — but the audit trail now distinguishes them.
-r = grant(declare("invoice_analysis", initiated_by="schedule"))
-print(f"[broker] same task via schedule     -> {r.status_code} "
-      f"(audit will show via:schedule vs via:human above)")
+# The agent cannot say how its task came to exist. A declaration that
+# tries is refused (draft-cadena-oauth-task-basis-00, section 4.4).
+r = grant({**declare("invoice_analysis"), "task_basis": "human"})
+print(f"[broker] agent claims task_basis=human -> {r.status_code} "
+      f"(the broker determines the value)")
 
 # ---------------- ACT 2: the boundaries ----------------
 act(2, "Out-of-scope attempts are denied — at broker AND at resource")

@@ -10,6 +10,8 @@ from common.config import BROKER_SECRET, BROKER_ISSUER, ERP_AUDIENCE
 
 app = FastAPI(title="Mock ERP")
 
+# Broker tokens name the person in "sub" and the acting software in "act"
+# (RFC 8693 section 4.1).
 def _require(token_header: str, needed_scope: str) -> dict:
     try:
         claims = jwt.decode(token_header.removeprefix("Bearer "), BROKER_SECRET,
@@ -32,15 +34,15 @@ def invoices(quarter: str = "Q2", authorization: str = Header(...)):
     return {"quarter": quarter,
             "invoices": [{"id": "INV-1001", "amount": 12500.00},
                          {"id": "INV-1002", "amount": 8300.50}],
-            "served_to": {"agent": c["sub"], "on_behalf_of": c["act"]["sub"],
-                          "task_id": c["task_id"]}}
+            "served_to": {"agent": c["act"]["sub"], "on_behalf_of": c["sub"],
+                          "txn": c.get("txn")}}
 
 @app.post("/ledger", status_code=201)
 def ledger(entry: LedgerEntry, authorization: str = Header(...)):
     c = _require(authorization, "erp/ledger:post")
     return {"posted": entry.model_dump(),
-            "by": {"agent": c["sub"], "on_behalf_of": c["act"]["sub"],
-                   "task_id": c["task_id"]}}
+            "by": {"agent": c["act"]["sub"], "on_behalf_of": c["sub"],
+                   "txn": c.get("txn")}}
 
 @app.get("/payroll")
 def payroll(authorization: str = Header(...)):
