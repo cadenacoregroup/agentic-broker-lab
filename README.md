@@ -47,7 +47,7 @@ uvicorn broker.main:app --port 8001 &
 uvicorn erp.main:app --port 8002 &
 python agent/demo.py       # runs all three acts
 python audit/view.py       # the attribution chain
-pytest                     # policy and broker tests
+pytest                     # policy, broker and resource tests
 ```
 
 ## The three acts
@@ -64,7 +64,9 @@ pytest                     # policy and broker tests
 3. **The irreversible verb** — `ledger_posting` parks as `pending_approval`;
    only the delegating human, signing in at the broker for that request, can
    release it; the agent collects a grant that is still scoped and
-   short-lived, and the ERP accepts the posting because the task is `human`.
+   short-lived. The ERP accepts the posting because it matches the account
+   and amount Maria approved, the token has not been used, and the task is
+   `human`. The value alone is not an approval of the posting.
 
 ## task_basis (called `initiated_by` in the paper)
 
@@ -96,8 +98,8 @@ How the broker determines the value (section 4.2):
 
 - `human`: the person signed in at the broker for this request. The agent
   asks the broker to hold the request (`interact`, or any task class that
-  needs approval); the person opens `/approve/{id}`, sees what is asked, and
-  signs in for that request; the agent then collects the token. A token
+  needs approval); the person signs in at `/approve/{id}` for that request,
+  sees what is asked, and approves; the agent then collects the token. A token
   that only names the person is not enough: the sign-in must be made for
   this request and after it started (section 4.2.1). The task is created
   when the person approves, so the approval is part of creating it
@@ -117,7 +119,11 @@ is within its maximum age (`max_task_age_seconds` in the catalog, section
 4.5), the request stays within the task's authority, and the requester is
 not a scheduler. A continuation keeps `txn` and the value and nests the new
 agent in `act`; scope and lifetime only narrow. Anything else is a new task
-with a value of its own, which cannot be `human` (sections 5.4, 5.5).
+with a value of its own, which cannot be `human` (sections 5.4, 5.5). A new
+task started this way still takes its authority from the presented token:
+the actor chain continues, the approved details carry over, and scope and
+lifetime cannot exceed the presented token's. The record names the task and
+token it came from.
 
 The ERP reads `task_basis` only from a token that also has `txn`, treats an
 absent or unknown value as not `human`, and uses it for one rule that only
@@ -125,24 +131,62 @@ refuses: a ledger posting needs a `human` task (sections 6, 6.1). It records
 every access decision with the value and `txn` (section 8). The value is
 never an input to the grant computation in `broker/policy.py`.
 
-The token also follows the draft's examples (Appendix A) and RFC 8693: `sub`
-is the person the agent acts for, `act` names the agent, and `client_id` and
-`jti` are present. At `paper-v1.0` the agent was in `sub` and the person in
-`act`.
+The token follows RFC 8693 and section 5.2 of the draft: `sub` is the person
+the agent acts for, `act` names the acting agent and nests earlier agents,
+and `client_id` and `jti` are present. The draft's examples (Appendix A) show
+`act` only once a second agent acts; this lab sets it from the first agent
+on, as the paper's delegation chain does. At `paper-v1.0` the agent was in
+`sub` and the person in `act`.
+
+One difference from the draft's examples is deliberate. In Appendix A.4 an
+agent starts a new task with authority the presented token did not have,
+because the deployment separately allows it. This lab refuses that at
+`/exchange`: authority only narrows along a chain (paper section 6.3). New
+authority is requested at `/grant`, with a delegation. Nothing in the draft
+requires an issuer to grant a request.
+
+## What the broker enforces and records
+
+These follow the paper's model (sections 5.2, 6.3, 7.2 and 8.2):
+
+- **Approval covers one action.** The person signs in, opens the request,
+  and approves what was shown; the record keeps what was shown. The task's
+  params travel in every token of the task as `authorization_details`
+  (RFC 9396). The ERP refuses a posting that differs from the approved
+  account and amount, and refuses a second posting with the same token.
+- **A held request is decided again** when the person approves it and when
+  the agent collects it, under the policy then in force; it can only stay
+  the same or narrow.
+- **The catalog sets what a task may declare.** Each class lists the params
+  it takes and their types; `ledger_posting` needs `account` and `amount`,
+  and the amount must be a finite number within the class limit. Anything
+  else is denied before anyone is asked.
+- **A grant cannot outlive its delegation.** Its expiry is capped at the
+  expiry of the delegation token behind it (or of the token presented at
+  `/exchange`), and a held request ends when its delegation does.
+- **Actor chains have a maximum length** (`MAX_ACTORS`, 3).
+- **Every request the broker or the ERP refuses is recorded**, including
+  invalid tokens, malformed requests, unknown paths and internal errors, not
+  only policy denials. A refusal after the agent or the person has been
+  authenticated names them; internal errors are recorded without a caller.
+  Every broker line names the policy version: a hash of the two policy
+  files.
 
 ## Roadmap
 
 - **Phase 1** — a production identity provider: OIDC sign-in, JWKS
-  validation, the agent as a registered client, and RFC 8693 token exchange
-  in `_mint`.
-- **Phase 2** — delegation-chain hop (sub-agent receives the intersection of
-  its parent's grant), divergence detection + revocation of live grants.
+  validation, the agent as a registered client, and asymmetric signing of
+  broker tokens. The simplified `/exchange` becomes a standard RFC 8693
+  token endpoint.
+- **Phase 2** — divergence detection and revocation of live grants. The
+  delegation-chain hop already exists in simplified form (`/exchange`).
 - **Phase 3** — a governance plane: directory-native agent identities and
   governed entitlements with named sponsors as the "may ever" ceiling; publish
   alongside the "Anatomy of an Identity Broker" essay.
 
 *Deliberately not production-grade: one scenario, one resource, shapes over
-robustness. HS256 shared secrets stand in for JWKS; a dict stands in for a
-pending-approval store.*
+robustness. HS256 shared secrets stand in for JWKS, and every process can
+read them; dicts stand in for the task, pending-approval and spent-token
+stores.*
 
 © Cadena Core Group — MIT license.

@@ -1,8 +1,9 @@
 """Phase 0 configuration. In Phase 1, IDP_SECRET validation is replaced by
 JWKS validation against a production identity provider, and BROKER mints via
 OAuth token exchange (RFC 8693)."""
-IDP_SECRET = "phase0-mock-idp-secret"        # stands in for a production IdP
-BROKER_SECRET = "phase0-broker-signing-key"  # broker's own signing key
+# Shared HS256 secrets, 32 bytes or more (RFC 7518 section 3.2).
+IDP_SECRET = "phase0-mock-idp-signing-secret-not-for-production"   # stands in for a production IdP
+BROKER_SECRET = "phase0-broker-signing-secret-not-for-production"  # broker's own signing key
 IDP_ISSUER = "mock-idp"
 BROKER_ISSUER = "cadena-broker"
 ERP_AUDIENCE = "erp-api"

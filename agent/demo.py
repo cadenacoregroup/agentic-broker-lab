@@ -40,13 +40,13 @@ def grant(decl, delegation=MARIA, requester=AGENT):
                                "X-Delegation": delegation})
 
 def maria_signs_in_and_approves(rid):
-    # Maria opens the request at the broker, sees it, signs in for it.
-    shown = httpx.get(f"{BROKER_URL}/approve/{rid}").json()
-    print(f"[maria]  sees: {shown['task_class']} {shown['params']} "
+    # Maria signs in at the broker for this request, sees it, approves it.
+    signed_in = {"X-Approver": login("maria@cadenacore.dev", rid)}
+    shown = httpx.get(f"{BROKER_URL}/approve/{rid}", headers=signed_in).json()
+    print(f"[maria]  signs in, sees: {shown['task_class']} {shown['params']} "
           f"scope={shown['scope']} by {shown['agent']}")
-    r = httpx.post(f"{BROKER_URL}/approve/{rid}",
-                   headers={"X-Approver": login("maria@cadenacore.dev", rid)})
-    print(f"[maria]  signs in at the broker and approves -> {r.status_code}")
+    r = httpx.post(f"{BROKER_URL}/approve/{rid}", headers=signed_in)
+    print(f"[maria]  approves -> {r.status_code}")
 
 def collect(rid, requester=AGENT):
     return httpx.post(f"{BROKER_URL}/grant/{rid}/token",
@@ -101,17 +101,20 @@ print(f"[erp]    invoices token on /payroll -> {r.status_code}: {r.json()['detai
 r = httpx.post(f"{ERP_URL}/ledger", json={"account": "4000", "amount": 99.0},
                headers={"Authorization": f"Bearer {token}"})
 print(f"[erp]    invoices token on /ledger  -> {r.status_code}: {r.json()['detail']}")
-r = grant(declare("ledger_posting"), delegation=user_token("intern@cadenacore.dev"))
+POSTING = {"account": "4000", "amount": 30000.0}
+r = grant(declare("ledger_posting", POSTING), delegation=user_token("intern@cadenacore.dev"))
 print(f"[broker] intern delegates posting   -> {r.status_code}: {r.json()['detail']}"
       f"  (empty intersection: delegator lacks the right)")
-rid = grant(declare("ledger_posting")).json()["grant_request_id"]
+r = grant(declare("ledger_posting", {"account": "4000", "amount": 90000.0}))
+print(f"[broker] posting above the catalog limit -> {r.status_code}: {r.json()['detail']}")
+rid = grant(declare("ledger_posting", POSTING)).json()["grant_request_id"]
 r = httpx.post(f"{BROKER_URL}/approve/{rid}", headers={"X-Approver": MARIA})
 print(f"[broker] approve with a token that only names Maria -> {r.status_code}: "
       f"{r.json()['detail']}")
 
 # ---------------- ACT 3: the irreversible verb ----------------
 act(3, "Irreversible verb parks for the delegating human")
-r = grant(declare("ledger_posting", {"account": "4000", "amount": 30000.0}))
+r = grant(declare("ledger_posting", POSTING))
 rid = r.json()["grant_request_id"]
 print(f"[broker] ledger_posting -> {r.json()['status']} (id={rid}, "
       f"approver={r.json()['approver']})")
@@ -129,5 +132,11 @@ print(f"[erp]    {r.status_code} — posted {r.json()['posted']['amount']} "
       f"by agent={r.json()['by']['agent']} "
       f"on_behalf_of={r.json()['by']['on_behalf_of']} "
       f"task_basis={r.json()['by']['task_basis']}")
+r = httpx.post(f"{ERP_URL}/ledger", json={"account": "4000", "amount": 30000.0},
+               headers={"Authorization": f"Bearer {token}"})
+print(f"[erp]    the same token again -> {r.status_code}: {r.json()['detail']}")
+r = httpx.post(f"{ERP_URL}/ledger", json={"account": "4000", "amount": 30001.0},
+               headers={"Authorization": f"Bearer {token}"})
+print(f"[erp]    a different amount   -> {r.status_code}: {r.json()['detail']}")
 
 print("\nDone. Run `python audit/view.py` to see the full attribution chain.\n")

@@ -8,9 +8,14 @@ task_classes:
     ttl_seconds: 600
     max_task_age_seconds: 1800   # no continuation after this
     approval_required: false
+    params: {quarter: string}   # the only params a task may declare
   ledger_posting:
     description: Post a ledger entry (irreversible verb)
     grants: ["erp/ledger:post"]
     ttl_seconds: 300
     max_task_age_seconds: 600
     approval_required: true   # human-in-the-loop gate
+    params: {account: string, amount: number}
+    required_params: [account, amount]
+    limits:
+      amount_max: 50000       # per posting
