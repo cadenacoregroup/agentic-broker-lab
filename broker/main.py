@@ -2,13 +2,13 @@
 Verify requester -> decide (policy intersection) -> mint (short-lived, scoped) -> audit.
 
 Tokens carry the task_basis and txn claims of the Internet-Draft
-draft-cadena-oauth-task-basis-00. Section numbers in comments are sections of
+draft-cadena-oauth-task-basis-01. Section numbers in comments are sections of
 that draft unless they say "paper". The paper (v1.0, section 7.5) called the
 claim initiated_by; see the README."""
 import json, math, os, sys, threading, time, uuid
 from typing import List, Optional
 import jwt
-from fastapi import FastAPI, Header, HTTPException, Request
+from fastapi import Cookie, FastAPI, Header, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.exception_handlers import (http_exception_handler,
                                         request_validation_exception_handler)
@@ -18,13 +18,20 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from common.config import (IDP_SECRET, IDP_ISSUER, BROKER_SECRET, BROKER_ISSUER,
-                           ERP_AUDIENCE, AUDIT_LOG)
+                           ERP_AUDIENCE, AUDIT_LOG, BROKER_CLIENT_ID,
+                           IDP_PROMPTS_WHEN_ASKED, SIGN_IN_SECONDS,
+                           CLOCK_SKEW_SECONDS)
 from broker.policy import (evaluate, task_max_age, is_scheduler, check_params,
                            requires_approval, policy_version)
 
 app = FastAPI(title="Cadena Broker (Phase 0)")
 PENDING: dict = {}  # grant_request_id -> request held for the person
 TASKS: dict = {}    # txn -> task record (section 4.1)
+SIGN_INS: dict = {} # state -> the broker's sign-in request to the IdP
+SIGN_IN_LOCK = threading.Lock()  # guards SIGN_INS, apart from approvals
+MAX_SIGN_INS = 1000     # oldest sign-in requests are dropped beyond this
+MAX_SIGN_INS_PER_REQUEST = 3
+UA_COOKIE = "broker_ua" # binds a sign-in to the browser that started it
 LOCK = threading.Lock()  # guards check-and-set on PENDING
 HOLD_SECONDS = 600  # a held request that nobody releases in time is dropped
 MAX_ACTORS = 3      # longest actor chain the broker will mint (paper section 6.3)
@@ -233,7 +240,7 @@ def grant(decl: TaskDeclaration,
                             "scope": d["scope"], "ttl": d["ttl"],
                             "held_at": int(time.time()),
                             "delegation_exp": delegation["exp"],
-                            "shown_to": None, "released": None}
+                            "session": None, "released": None}
         _audit("pending_approval", grant_request_id=rid, txn=None,
                task_basis=None, task_class=decl.task_class, params=decl.params,
                delegator=delegator, agent=agent, scope=d["scope"])
@@ -272,56 +279,137 @@ def _recheck(rid: str, ctx: dict, txn: Optional[str], basis: Optional[str]) -> i
         raise Denied(403, d["reason"])
     return min(ctx["ttl"], d["ttl"])
 
-def _person_signed_in(rid: str, token: str) -> tuple:
-    # A token that merely names the person is not a human interaction
-    # (section 4.2.1). The broker needs a sign-in made for this request
-    # (nonce) after it started (auth_time), by the delegating person. The
-    # sign-in is checked before anything about the request is revealed.
-    claims = _decode_identity(token, "user")
-    if claims.get("nonce") != rid:
-        _refuse(401, "not a sign-in for this request", path=f"/approve/{rid}",
-                approver=claims["sub"])
-    ctx = _held(rid, path=f"/approve/{rid}", approver=claims["sub"])
-    if claims["sub"] != ctx["delegator"]:
-        _refuse(403, "only the delegating human can approve", path=f"/approve/{rid}",
-                approver=claims["sub"], grant_request_id=rid)
-    auth_time = claims.get("auth_time")
-    if not isinstance(auth_time, int) or auth_time < ctx["held_at"]:
-        _refuse(401, "sign-in is older than the request", path=f"/approve/{rid}",
-                approver=claims["sub"], grant_request_id=rid)
-    return claims, ctx
-
 def _shown(ctx: dict) -> dict:
     # What the person is shown, and what the record says they were shown.
     return {"task_class": ctx["task_class"], "params": ctx["params"],
             "scope": ctx["scope"], "agent": ctx["agent"],
             "on_behalf_of": ctx["delegator"]}
 
+# The person's step for a held request (section 4.2.1). The broker relies
+# on the IdP to authenticate the person, so it counts the result only if:
+# the IdP is not the requester; the broker sent the person there for this
+# request (GET below, with a state and a nonce the broker chose); the
+# result comes back in answer to that request and bound to it (state used
+# once, ID token addressed to the broker, the broker's nonce), not as
+# something the requester supplied; and the result shows a prompt for this
+# request (auth_time not earlier than the broker's request, and the IdP
+# arrangement in common/config.py). A token that names the person, a
+# sign-in made for another client or another request, or a signed approval
+# that anyone delivers is not a human interaction.
+#
+# Phase 0 limit: the broker cannot tell who delivers the IdP's answer. The
+# mock IdP is a library any process can call, and the sign-in endpoints
+# answer any caller, so a requesting agent can start the sign-in, call the
+# IdP as if it were the person, and obtain "human" (see the README and
+# tests/test_broker.py, test_phase0_limit_*). The cookie below binds the
+# steps to one user agent, which is the right structure, but it does not
+# stop software that plays the browser. Conditions 1 and 3 hold only when a
+# production IdP authenticates the person in their own browser and returns
+# the result to a redirect URI registered for the broker (Phase 1). Even
+# then, software that drives the person's browser can obtain "human"
+# (-01 section 9.2). If that IdP answers by cross-site POST, the cookie
+# needs SameSite=None and Secure.
+
+def _prune_sign_ins(now: int):
+    # Oldest first (dicts keep insertion order); bounded in size.
+    for k in list(SIGN_INS):
+        if now - SIGN_INS[k]["requested_at"] <= SIGN_IN_SECONDS and len(SIGN_INS) < MAX_SIGN_INS:
+            break
+        SIGN_INS.pop(k, None)
+
 @app.get("/approve/{rid}")
-def show(rid: str, x_approver: str = Header(...)):
-    # Only the delegating person, signed in for this request, sees it. The
-    # broker remembers that it showed it, so the approval can record exactly
-    # what was displayed (paper 7.2).
-    claims, ctx = _person_signed_in(rid, x_approver)
-    ctx["shown_to"] = claims["sub"]
-    return _shown(ctx)
+def start_sign_in(rid: str, response: Response):
+    # Directs the person to the IdP. Reveals nothing about the request: the
+    # answer is the same whether or not it exists, but a sign-in is kept
+    # only for a request that is held, at most a few per request, so calls
+    # for other ids cannot push out a person's sign-in. The cookie is new on
+    # every call; the broker never adopts a value the browser offers.
+    state, nonce, ua = uuid.uuid4().hex, uuid.uuid4().hex, uuid.uuid4().hex
+    response.set_cookie(UA_COOKIE, ua, httponly=True, samesite="lax", path="/approve")
+    with SIGN_IN_LOCK:
+        now = int(time.time())
+        _prune_sign_ins(now)
+        if rid in PENDING:
+            mine = [k for k, v in SIGN_INS.items() if v["rid"] == rid]
+            for k in mine[:max(0, len(mine) - MAX_SIGN_INS_PER_REQUEST + 1)]:
+                SIGN_INS.pop(k, None)
+            SIGN_INS[state] = {"rid": rid, "nonce": nonce, "requested_at": now, "ua": ua}
+    _audit("sign_in_started", grant_request_id=rid, txn=None, task_basis=None)
+    return {"sign_in": {"idp": IDP_ISSUER, "client_id": BROKER_CLIENT_ID,
+                        "state": state, "nonce": nonce, "prompt": "login"},
+            "return_to": f"/approve/{rid}/signed-in"}
+
+class SignInResult(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    state: str
+    id_token: str
+
+@app.post("/approve/{rid}/signed-in")
+def signed_in(rid: str, result: SignInResult,
+              ua: Optional[str] = Cookie(None, alias=UA_COOKIE)):
+    where = {"path": f"/approve/{rid}/signed-in"}
+    with SIGN_IN_LOCK:
+        req = SIGN_INS.pop(result.state, None)           # one use
+    if req is None or req["rid"] != rid:
+        _refuse(401, "not a sign-in this broker asked for", **where)
+    if ua is None or ua != req["ua"]:
+        _refuse(401, "not the browser that started this sign-in", **where)
+    if int(time.time()) - req["requested_at"] > SIGN_IN_SECONDS:
+        _refuse(401, "sign-in request expired", **where)
+    try:
+        claims = jwt.decode(result.id_token, IDP_SECRET, algorithms=["HS256"],
+                            issuer=IDP_ISSUER, audience=BROKER_CLIENT_ID,
+                            options={"require": ["exp", "iat", "sub", "aud",
+                                                 "nonce", "auth_time"]})
+    except jwt.PyJWTError as e:
+        _refuse(401, f"invalid sign-in result: {e}", **where)
+    who = {**where, "approver": claims["sub"]}
+    if claims.get("typ") != "id" or claims["nonce"] != req["nonce"]:
+        _refuse(401, "sign-in result is not for this request", **who)
+    if not IDP_PROMPTS_WHEN_ASKED:
+        _refuse(401, "no arrangement shows that the IdP prompted", **who)
+    auth_time = claims["auth_time"]
+    if not isinstance(auth_time, int) or auth_time < req["requested_at"] - CLOCK_SKEW_SECONDS:
+        _refuse(401, "authentication is older than the broker's request", **who)
+    if auth_time > int(time.time()) + CLOCK_SKEW_SECONDS:
+        _refuse(401, "authentication time is in the future", **who)
+    ctx = _held(rid, **who)
+    if claims["sub"] != ctx["delegator"]:
+        _refuse(403, "only the delegating human can approve", grant_request_id=rid, **who)
+    session = uuid.uuid4().hex
+    with LOCK:
+        ctx["session"] = {"id": session, "sub": claims["sub"], "auth_time": auth_time,
+                          "ua": ua, "expires": int(time.time()) + SIGN_IN_SECONDS}
+    _audit("signed_in", grant_request_id=rid, approver=claims["sub"],
+           auth_time=auth_time, txn=None, task_basis=None)
+    # Only now is the request shown, and the record keeps what was shown
+    # (paper 7.2).
+    return {"approval_session": session, "request": _shown(ctx)}
 
 @app.post("/approve/{rid}")
-def approve(rid: str, x_approver: str = Header(...)):
-    claims, ctx = _person_signed_in(rid, x_approver)
-    who = {"path": f"/approve/{rid}", "approver": claims["sub"], "grant_request_id": rid}
+def approve(rid: str, x_approval_session: str = Header(...),
+            ua: Optional[str] = Cookie(None, alias=UA_COOKIE)):
+    who = {"path": f"/approve/{rid}"}
     with LOCK:
+        ctx = PENDING.get(rid)
+        session = ctx.get("session") if ctx else None
+        if (session is None or session["id"] != x_approval_session
+                or ua is None or ua != session["ua"]):
+            _refuse(401, "no sign-in for this request", **who)
+        who.update(approver=session["sub"], grant_request_id=rid)
+        ctx = _held(rid, **who)
+        if int(time.time()) > session["expires"]:
+            _refuse(401, "sign-in expired; sign in again", **who)
         if ctx["released"] is not None:
             _refuse(409, "already approved", **who)
-        if ctx["shown_to"] != claims["sub"]:
-            _refuse(409, "open the request before approving it", **who)
+        ctx["session"] = None                             # one use
         ttl = _recheck(rid, ctx, None, None)
         txn = _create_task(_determine_task_basis(ctx["agent"], human_interaction=True),
                            ctx["agent"], ctx["delegator"], ctx["task_class"],
                            ctx["scope"], _details(ctx["task_class"], ctx["params"]),
-                           auth_time=claims["auth_time"])
+                           auth_time=session["auth_time"])
         ctx["released"], ctx["ttl"] = txn, ttl
-        _audit("approved", grant_request_id=rid, approver=claims["sub"], txn=txn,
+        _audit("approved", grant_request_id=rid, approver=session["sub"], txn=txn,
                task_basis=TASKS[txn]["task_basis"], task_class=ctx["task_class"],
                shown=_shown(ctx))
     return {"status": "approved", "grant_request_id": rid}

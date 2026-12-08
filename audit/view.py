@@ -6,7 +6,8 @@ from common.config import AUDIT_LOG
 ICONS = {"granted": "[GRANT]  ", "denied": "[DENY]   ",
          "pending_approval": "[PENDING]", "approved": "[APPROVE]",
          "resource_allowed": "[ERP OK] ", "resource_denied": "[ERP NO] ",
-         "rejected": "[REJECT] ", "collect_pending": "[POLL]   "}
+         "rejected": "[REJECT] ", "collect_pending": "[POLL]   ",
+         "sign_in_started": "[SIGN-IN]", "signed_in": "[SIGNED] "}
 
 def actors(act):
     chain = []
@@ -24,8 +25,10 @@ for line in open(AUDIT_LOG):
         detail = f"reason: {e['reason']}"
         if e.get("status"):
             detail = f"{e['status']} {detail}"
-    elif e["event"] == "approved":
+    elif e["event"] in ("approved", "signed_in"):
         detail = f"by {e['approver']}"
+    elif e["event"] == "sign_in_started":
+        detail = "sent to the IdP"
     elif e["event"] == "resource_allowed":
         detail = e["path"]
     elif e["event"] == "collect_pending":
@@ -40,6 +43,7 @@ for line in open(AUDIT_LOG):
         chain = " ".join(f"{k}={e[k]}" for k in ("approver", "agent") if e.get(k))
     basis = f" via:{e['task_basis']}" if e.get("task_basis") else " via:none"
     txn = f" txn:{e['txn'][:8]}" if e.get("txn") else " txn:-"
-    what = e.get("task_class") or e.get("path", "")
+    what = (e.get("task_class") or e.get("path")
+            or (f"request {e['grant_request_id'][:8]}" if e.get("grant_request_id") else ""))
     policy = f"  [policy {e['policy_version']}]" if e.get("policy_version") else ""
     print(f"{e['ts']}  {icon}  {what}{basis}{txn}  {chain}  {detail}{policy}")

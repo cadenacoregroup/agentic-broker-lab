@@ -8,8 +8,8 @@ import os, sys
 import httpx, jwt
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-from common.config import BROKER_URL, ERP_URL
-from idp.issue import user_token, agent_token, login
+from common.config import BROKER_URL, ERP_URL, BROKER_CLIENT_ID
+from idp.issue import user_token, agent_token, authenticate
 
 MARIA = user_token("maria@cadenacore.dev")      # standing delegation
 AGENT = agent_token("invoice-agent-01")
@@ -40,12 +40,21 @@ def grant(decl, delegation=MARIA, requester=AGENT):
                                "X-Delegation": delegation})
 
 def maria_signs_in_and_approves(rid):
-    # Maria signs in at the broker for this request, sees it, approves it.
-    signed_in = {"X-Approver": login("maria@cadenacore.dev", rid)}
-    shown = httpx.get(f"{BROKER_URL}/approve/{rid}", headers=signed_in).json()
-    print(f"[maria]  signs in, sees: {shown['task_class']} {shown['params']} "
+    # Maria opens the request at the broker in her browser; the broker sends
+    # her to the IdP to sign in for it. The IdP's answer comes back to the
+    # broker in the same browser, with the broker's own state; only then
+    # does the broker show her the request.
+    browser = httpx.Client(base_url=BROKER_URL)
+    req = browser.get(f"/approve/{rid}").json()["sign_in"]
+    id_token = authenticate("maria@cadenacore.dev", req["client_id"],
+                            req["state"], req["nonce"], req["prompt"])
+    r = browser.post(f"/approve/{rid}/signed-in",
+                     json={"state": req["state"], "id_token": id_token}).json()
+    shown = r["request"]
+    print(f"[maria]  signs in at the IdP, sees: {shown['task_class']} {shown['params']} "
           f"scope={shown['scope']} by {shown['agent']}")
-    r = httpx.post(f"{BROKER_URL}/approve/{rid}", headers=signed_in)
+    r = browser.post(f"/approve/{rid}",
+                     headers={"X-Approval-Session": r["approval_session"]})
     print(f"[maria]  approves -> {r.status_code}")
 
 def collect(rid, requester=AGENT):
@@ -70,7 +79,7 @@ print(f"[erp]    {r.status_code} — {len(body['invoices'])} invoices; "
       f"on_behalf_of={body['served_to']['on_behalf_of']}")
 
 # The agent cannot say how its task came to exist (section 4.4 of
-# draft-cadena-oauth-task-basis-00).
+# draft-cadena-oauth-task-basis-01).
 r = grant({**declare("invoice_analysis"), "task_basis": "human"})
 print(f"[broker] agent claims task_basis=human -> {r.status_code} "
       f"(the broker determines the value)")
@@ -107,9 +116,23 @@ print(f"[broker] intern delegates posting   -> {r.status_code}: {r.json()['detai
       f"  (empty intersection: delegator lacks the right)")
 r = grant(declare("ledger_posting", {"account": "4000", "amount": 90000.0}))
 print(f"[broker] posting above the catalog limit -> {r.status_code}: {r.json()['detail']}")
+# Only the IdP's answer to the broker's own request counts
+# (draft-cadena-oauth-task-basis-01, section 4.2.1). Other evidence the
+# agent brings is refused. (In Phase 0 the agent could still play Maria at
+# the mock IdP; the README says so.)
 rid = grant(declare("ledger_posting", POSTING)).json()["grant_request_id"]
-r = httpx.post(f"{BROKER_URL}/approve/{rid}", headers={"X-Approver": MARIA})
-print(f"[broker] approve with a token that only names Maria -> {r.status_code}: "
+agent_browser = httpx.Client(base_url=BROKER_URL)
+req = agent_browser.get(f"/approve/{rid}").json()["sign_in"]
+r = agent_browser.post(f"/approve/{rid}/signed-in",
+                       json={"state": req["state"], "id_token": MARIA})
+print(f"[broker] agent sends a token that only names Maria -> {r.status_code}: "
+      f"{r.json()['detail']}")
+req = agent_browser.get(f"/approve/{rid}").json()["sign_in"]
+elsewhere = authenticate("maria@cadenacore.dev", "invoice-agent-01",
+                         req["state"], req["nonce"], "login")
+r = agent_browser.post(f"/approve/{rid}/signed-in",
+                       json={"state": req["state"], "id_token": elsewhere})
+print(f"[broker] agent forwards Maria's sign-in at the agent -> {r.status_code}: "
       f"{r.json()['detail']}")
 
 # ---------------- ACT 3: the irreversible verb ----------------

@@ -16,18 +16,24 @@ def mint(subject: str, subject_type: str, ttl: int = 3600) -> str:
 def user_token(upn: str) -> str: return mint(upn, "user")
 def agent_token(agent_id: str) -> str: return mint(agent_id, "agent")
 
-def login(upn: str, nonce: str, auth_time: int = None) -> str:
-    """The result of a person signing in for one request: carries the time of
-    authentication and the request it was made for (nonce). The broker counts
-    it as a human interaction only for that request and only if the sign-in
-    happened after the request started (draft-cadena-oauth-task-basis-00,
-    section 4.2.1). In Phase 0 any process that can import this module can
-    produce one; Phase 1 moves sign-in to a production identity provider."""
+def authenticate(upn: str, client_id: str, state: str, nonce: str,
+                 prompt: str) -> str:
+    """The mock IdP answering an authentication request that a client sent
+    the person to: it prompts the person and returns an ID token addressed
+    to that client, carrying the client's nonce and the time of
+    authentication. It answers only requests that ask it to prompt, so a
+    result always shows a fresh authentication. The broker relies on this
+    (draft-cadena-oauth-task-basis-01, section 4.2.1). The state belongs to
+    the client and comes back with the result; the IdP does not sign it.
+    In Phase 0 the caller stands for the person, and any process that can
+    import this module can answer; Phase 1 moves sign-in to a production
+    identity provider."""
+    if prompt != "login":
+        raise ValueError("the mock IdP only answers requests that ask it to prompt")
     now = int(time.time())
     return jwt.encode(
-        {"iss": IDP_ISSUER, "sub": upn, "typ": "user",
-         "auth_time": now if auth_time is None else auth_time, "nonce": nonce,
-         "iat": now, "exp": now + 300},
+        {"iss": IDP_ISSUER, "aud": client_id, "sub": upn, "typ": "id",
+         "nonce": nonce, "auth_time": now, "iat": now, "exp": now + 120},
         IDP_SECRET, algorithm="HS256")
 
 if __name__ == "__main__":

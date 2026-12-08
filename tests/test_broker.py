@@ -1,5 +1,5 @@
 """Broker tests for the task_basis and txn claims of
-draft-cadena-oauth-task-basis-00. Section numbers are sections of that draft."""
+draft-cadena-oauth-task-basis-01. Section numbers are sections of that draft."""
 import json, os, sys, time
 import jwt
 import pytest
@@ -8,7 +8,8 @@ from fastapi.testclient import TestClient
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import broker.main as broker
 from common.config import BROKER_SECRET, BROKER_ISSUER, ERP_AUDIENCE
-from idp.issue import user_token, agent_token, login, mint
+from idp.issue import user_token, agent_token, authenticate, mint
+from common.config import IDP_SECRET, IDP_ISSUER, BROKER_CLIENT_ID
 from broker.policy import policy_version
 
 MARIA = "maria@cadenacore.dev"
@@ -24,6 +25,7 @@ def b(tmp_path, monkeypatch):
     monkeypatch.setattr(broker, "AUDIT_LOG", str(tmp_path / "audit.jsonl"))
     broker.PENDING.clear()
     broker.TASKS.clear()
+    broker.SIGN_INS.clear()
     return TestClient(broker.app)
 
 def _grant(client, decl, delegator=MARIA, agent=AGENT):
@@ -39,11 +41,28 @@ def _audit_lines():
     with open(broker.AUDIT_LOG) as f:
         return [json.loads(line) for line in f]
 
+def _id_token(**over):
+    """An ID token from the mock IdP, with any claim replaced (for tests)."""
+    now = int(time.time())
+    claims = {"iss": IDP_ISSUER, "aud": BROKER_CLIENT_ID, "sub": MARIA, "typ": "id",
+              "nonce": "n", "auth_time": now, "iat": now, "exp": now + 120, **over}
+    return jwt.encode(claims, IDP_SECRET, algorithm="HS256")
+
+def _sign_in(client, rid, who=MARIA):
+    """The person opens the request; the broker sends them to the IdP with
+    its own state and nonce; the IdP's answer goes back to the broker."""
+    req = client.get(f"/approve/{rid}").json()["sign_in"]
+    id_token = authenticate(who, req["client_id"], req["state"], req["nonce"], req["prompt"])
+    return client.post(f"/approve/{rid}/signed-in",
+                       json={"state": req["state"], "id_token": id_token})
+
 def _approve(client, rid, who=MARIA):
-    """The person signs in for the request, opens it, and approves it."""
-    signed_in = {"X-Approver": login(who, rid)}
-    client.get(f"/approve/{rid}", headers=signed_in)
-    return client.post(f"/approve/{rid}", headers=signed_in)
+    """Sign in for the request, see it, approve it."""
+    r = _sign_in(client, rid, who)
+    if r.status_code != 200:
+        return r
+    return client.post(f"/approve/{rid}",
+                       headers={"X-Approval-Session": r.json()["approval_session"]})
 
 def _human_token(client, task_class="invoice_analysis", agent=AGENT):
     """Hold, the person signs in at the broker for this request, collect."""
@@ -124,24 +143,106 @@ def test_task_is_created_when_the_person_approves(b):
     _approve(b, rid)
     assert len(broker.TASKS) == 1
 
-@pytest.mark.parametrize("make_token,status", [
-    (lambda rid: user_token(MARIA), 401),                         # no sign-in for this request
-    (lambda rid: login(MARIA, "other-request"), 401),             # sign-in for another request
-    (lambda rid: login(MARIA, rid, auth_time=int(time.time()) - 3600), 401),  # before the request
-    (lambda rid: login(INTERN, rid), 403),                        # not the delegating person
+# Section 4.2.1 of -01: the broker relies on the IdP to authenticate the
+# person, so only an answer to the broker's own request, bound to it and
+# showing a prompt for it, counts. Each case below is refused.
+@pytest.mark.parametrize("result,status", [
+    (lambda req: user_token(MARIA), 401),                                  # names Maria; no sign-in
+    (lambda req: authenticate(MARIA, AGENT, req["state"], req["nonce"], "login"), 401),  # sign-in at the agent
+    (lambda req: _id_token(nonce="someone-else's"), 401),                  # not the broker's nonce
+    (lambda req: _id_token(nonce=req["nonce"], typ="user"), 401),          # not an ID token
+    (lambda req: _id_token(nonce=req["nonce"],
+                           auth_time=int(time.time()) - 3600), 401),       # before the broker asked
+    (lambda req: _id_token(nonce=req["nonce"], sub=INTERN), 403),          # not the delegating person
 ])
-def test_only_a_fresh_sign_in_for_this_request_releases_it(b, make_token, status):
+def test_only_the_idp_answer_to_the_brokers_request_counts(b, result, status):
     rid = _grant(b, POSTING).json()["grant_request_id"]
-    r = b.post(f"/approve/{rid}", headers={"X-Approver": make_token(rid)})
+    req = b.get(f"/approve/{rid}").json()["sign_in"]
+    r = b.post(f"/approve/{rid}/signed-in", json={"state": req["state"], "id_token": result(req)})
     assert r.status_code == status
+    assert broker.TASKS == {} and broker.PENDING[rid]["session"] is None
+
+def test_a_state_the_broker_did_not_issue_is_refused(b):
+    rid = _grant(b, POSTING).json()["grant_request_id"]
+    req = b.get(f"/approve/{rid}").json()["sign_in"]
+    token = authenticate(MARIA, BROKER_CLIENT_ID, "made-up", req["nonce"], "login")
+    r = b.post(f"/approve/{rid}/signed-in", json={"state": "made-up", "id_token": token})
+    assert r.status_code == 401
+
+def test_a_state_is_used_once_and_only_for_its_request(b):
+    rid = _grant(b, POSTING).json()["grant_request_id"]
+    other = _grant(b, POSTING).json()["grant_request_id"]
+    req = b.get(f"/approve/{rid}").json()["sign_in"]
+    token = authenticate(MARIA, BROKER_CLIENT_ID, req["state"], req["nonce"], "login")
+    assert b.post(f"/approve/{other}/signed-in",
+                  json={"state": req["state"], "id_token": token}).status_code == 401
+    req = b.get(f"/approve/{rid}").json()["sign_in"]
+    token = authenticate(MARIA, BROKER_CLIENT_ID, req["state"], req["nonce"], "login")
+    body = {"state": req["state"], "id_token": token}
+    assert b.post(f"/approve/{rid}/signed-in", json=body).status_code == 200
+    assert b.post(f"/approve/{rid}/signed-in", json=body).status_code == 401
+
+def test_a_sign_in_request_expires(b, monkeypatch):
+    rid = _grant(b, POSTING).json()["grant_request_id"]
+    monkeypatch.setattr(broker, "SIGN_IN_SECONDS", -1)
+    assert _sign_in(b, rid).status_code == 401
+
+def test_no_human_without_an_arrangement_that_the_idp_prompts(b, monkeypatch):
+    # Fourth condition: the result, or the arrangement with the IdP, shows a prompt.
+    rid = _grant(b, POSTING).json()["grant_request_id"]
+    monkeypatch.setattr(broker, "IDP_PROMPTS_WHEN_ASKED", False)
+    assert _sign_in(b, rid).status_code == 401
     assert broker.TASKS == {}
 
-def test_approver_sees_the_request_and_never_receives_the_token(b):
+def test_the_mock_idp_answers_only_requests_that_ask_it_to_prompt():
+    with pytest.raises(ValueError):
+        authenticate(MARIA, BROKER_CLIENT_ID, "s", "n", "none")
+
+def test_approval_needs_the_session_from_the_sign_in(b):
     rid = _grant(b, POSTING).json()["grant_request_id"]
-    shown = b.get(f"/approve/{rid}", headers={"X-Approver": login(MARIA, rid)}).json()
-    assert shown["params"] == {"account": "4000", "amount": 30000}
-    r = _approve(b, rid)
+    assert b.post(f"/approve/{rid}", headers={"X-Approval-Session": "guess"}).status_code == 401
+    session = _sign_in(b, rid).json()["approval_session"]
+    assert b.post(f"/approve/{rid}", headers={"X-Approval-Session": "guess"}).status_code == 401
+    assert b.post(f"/approve/{rid}", headers={"X-Approval-Session": session}).status_code == 200
+    assert b.post(f"/approve/{rid}", headers={"X-Approval-Session": session}).status_code == 401
+
+def test_an_approval_session_expires(b, monkeypatch):
+    rid = _grant(b, POSTING).json()["grant_request_id"]
+    session = _sign_in(b, rid).json()["approval_session"]
+    broker.PENDING[rid]["session"]["expires"] = int(time.time()) - 1
+    assert b.post(f"/approve/{rid}", headers={"X-Approval-Session": session}).status_code == 401
+    assert broker.TASKS == {}
+
+def test_approver_sees_the_request_only_after_signing_in(b):
+    rid = _grant(b, POSTING).json()["grant_request_id"]
+    first = b.get(f"/approve/{rid}").json()
+    assert set(first) == {"sign_in", "return_to"}
+    r = _sign_in(b, rid)
+    assert r.json()["request"]["params"] == {"account": "4000", "amount": 30000}
+    r = b.post(f"/approve/{rid}", headers={"X-Approval-Session": r.json()["approval_session"]})
     assert "access_token" not in r.json()
+
+def test_signed_approval_delivered_by_the_agent_is_not_human(b):
+    # Section 4.2.1 and 4.2.3 of -01; Appendix B. Whatever the agent brings,
+    # the task it creates is "agent".
+    evidence = authenticate(MARIA, AGENT, "s", "n", "login")
+    assert _grant(b, {"task_class": "invoice_analysis",
+                      "params": {"approval": evidence}}).status_code == 403   # unknown param
+    assert _grant(b, {"task_class": "invoice_analysis",
+                      "approval": evidence}).status_code == 422               # unknown field
+    r = b.post("/grant", json={"task_class": "invoice_analysis"},
+               headers={"Authorization": f"Bearer {agent_token(AGENT)}",
+                        "X-Delegation": user_token(MARIA), "X-Approval": evidence})
+    assert _claims(r.json()["access_token"])["task_basis"] == "agent"         # ignored
+
+def test_collection_after_the_window_is_refused(b, monkeypatch):
+    # Definition of "human interaction" in -01 section 2: what the requester
+    # presents afterwards works once, within a short time.
+    rid = _grant(b, POSTING).json()["grant_request_id"]
+    _approve(b, rid)
+    monkeypatch.setattr(broker, "HOLD_SECONDS", -1)
+    r = b.post(f"/grant/{rid}/token", headers={"Authorization": f"Bearer {agent_token(AGENT)}"})
+    assert r.status_code == 404
 
 def test_token_is_collected_once_by_the_requesting_agent(b):
     rid = _grant(b, POSTING).json()["grant_request_id"]
@@ -246,21 +347,22 @@ def test_every_audit_line_carries_task_basis_and_txn(b):
     _approve(b, rid)
     b.post(f"/grant/{rid}/token", headers={"Authorization": f"Bearer {agent_token(AGENT)}"})
     lines = _audit_lines()
-    assert [e["event"] for e in lines] == ["granted", "denied", "denied",
-                                           "pending_approval", "approved", "granted"]
+    assert [e["event"] for e in lines] == ["granted", "denied", "denied", "pending_approval",
+                                           "sign_in_started", "signed_in", "approved", "granted"]
     for e in lines:
         assert "task_basis" in e and "txn" in e
         assert "initiated_by" not in e
         if e["event"] == "denied":
             assert e["txn"] is None
-        elif e["event"] == "pending_approval":
+        elif e["event"] in ("pending_approval", "sign_in_started", "signed_in"):
             assert e["txn"] is None and e["task_basis"] is None   # none determined yet
         else:
             assert e["txn"] in broker.TASKS
     assert lines[1]["task_basis"] == "agent"     # payroll_review: would not be held
     assert lines[2]["task_basis"] is None        # ledger_posting: held class, none determined
-    assert lines[4]["task_basis"] == lines[5]["task_basis"] == "human"
-    assert lines[4]["shown"]["task_class"] == "ledger_posting"
+    assert lines[6]["task_basis"] == lines[7]["task_basis"] == "human"
+    assert lines[6]["shown"]["task_class"] == "ledger_posting"
+    assert isinstance(lines[5]["auth_time"], int)
 
 # ---- Part 4: model fixes (paper sections 5.2, 6.3, 7.2, 8.2) ----
 
@@ -269,13 +371,13 @@ def test_every_rejection_is_recorded(b):
     b.post("/grant", json={"task_class": "invoice_analysis"}, headers=bad)       # 401
     _grant(b, {"task_class": "invoice_analysis", "task_basis": "human"})          # 422
     rid = _grant(b, POSTING).json()["grant_request_id"]
-    b.post(f"/approve/{rid}", headers={"X-Approver": login(INTERN, rid)})         # 403
-    b.post("/approve/nope", headers={"X-Approver": login(MARIA, "nope")})         # 404
+    _sign_in(b, rid, INTERN)                                                      # 403
+    _sign_in(b, "nope")                                     # 401: no sign-in kept for an unknown id
     b.get("/no-such-path")                                                        # 404
     rejected = [e for e in _audit_lines() if e["event"] == "rejected"]
     assert [(e["status"], e["path"]) for e in rejected] == [
-        (401, "/grant"), (422, "/grant"), (403, f"/approve/{rid}"),
-        (404, "/approve/nope"), (404, "/no-such-path")]
+        (401, "/grant"), (422, "/grant"), (403, f"/approve/{rid}/signed-in"),
+        (401, "/approve/nope/signed-in"), (404, "/no-such-path")]
     assert all(e["txn"] is None and e["task_basis"] is None for e in rejected)
 
 def test_policy_denials_are_recorded_once(b):
@@ -335,10 +437,9 @@ def test_posting_outside_the_catalog_limits_is_denied(b, params):
 
 def test_only_the_signed_in_person_can_see_a_held_request(b):
     rid = _grant(b, POSTING).json()["grant_request_id"]
-    assert b.get(f"/approve/{rid}").status_code == 422                       # no sign-in
-    assert b.get(f"/approve/{rid}", headers={"X-Approver": user_token(MARIA)}).status_code == 401
-    assert b.get(f"/approve/{rid}", headers={"X-Approver": login(INTERN, rid)}).status_code == 403
-    assert b.get(f"/approve/{rid}", headers={"X-Approver": login(MARIA, rid)}).status_code == 200
+    assert "request" not in b.get(f"/approve/{rid}").json()
+    assert _sign_in(b, rid, INTERN).status_code == 403
+    assert _sign_in(b, rid).json()["request"]["task_class"] == "ledger_posting"
 
 def test_signing_secrets_are_long_enough():
     from common.config import IDP_SECRET
@@ -459,16 +560,11 @@ def test_held_request_is_decided_again_at_collection(b, monkeypatch):
     d = _lines("denied")[-1]
     assert d["txn"] in broker.TASKS and d["task_basis"] == "human"
 
-def test_approval_requires_that_the_person_opened_the_request(b):
-    rid = _grant(b, POSTING).json()["grant_request_id"]
-    r = b.post(f"/approve/{rid}", headers={"X-Approver": login(MARIA, rid)})
-    assert r.status_code == 409
-    assert broker.TASKS == {}
 
 def test_refusals_after_sign_in_record_who(b):
     # Finding 7.
     rid = _grant(b, POSTING).json()["grant_request_id"]
-    b.post(f"/approve/{rid}", headers={"X-Approver": login(INTERN, rid)})
+    _sign_in(b, rid, INTERN)
     _approve(b, rid)
     b.post(f"/grant/{rid}/token", headers={"Authorization": f"Bearer {agent_token(AGENT2)}"})
     rejected = _lines("rejected")
@@ -497,7 +593,7 @@ def test_exchange_denials_are_recorded_once(b):
 
 def test_every_kind_of_line_names_the_policy_version(b):
     rid = _grant(b, POSTING).json()["grant_request_id"]                  # pending
-    b.post(f"/approve/{rid}", headers={"X-Approver": login(INTERN, rid)})  # rejected after sign-in
+    _sign_in(b, rid, INTERN)                                             # rejected after sign-in
     _approve(b, rid)                                                     # approved
     b.post(f"/grant/{rid}/token", headers={"Authorization": f"Bearer {agent_token(AGENT)}"})
     events = {e["event"] for e in _audit_lines()}
@@ -524,11 +620,13 @@ def test_exchanged_grant_does_not_outlive_the_presented_token(b, requester):
     assert c["exp"] <= _claims(subject)["exp"]
 
 def test_held_request_state_is_not_revealed_without_a_sign_in(b):
-    # Finding 10: junk gets 401 whether or not the request exists.
+    # The same answers whether or not the request exists.
     rid = _grant(b, POSTING).json()["grant_request_id"]
     for r_id in (rid, "0" * 32):
-        assert b.get(f"/approve/{r_id}", headers={"X-Approver": "junk"}).status_code == 401
-        assert b.post(f"/approve/{r_id}", headers={"X-Approver": "junk"}).status_code == 401
+        assert set(b.get(f"/approve/{r_id}").json()) == {"sign_in", "return_to"}
+        assert b.post(f"/approve/{r_id}", headers={"X-Approval-Session": "junk"}).status_code == 401
+        assert b.post(f"/approve/{r_id}/signed-in",
+                      json={"state": "junk", "id_token": "junk"}).status_code == 401
 
 def test_request_ids_are_full_length(b):
     rid = _grant(b, POSTING).json()["grant_request_id"]
@@ -603,3 +701,78 @@ def test_an_already_expired_grant_is_refused_before_a_task_exists(b):
     with pytest.raises(broker.Denied):
         broker._expiry(int(time.time()) - 1, path="/grant", agent=AGENT)
     assert broker.TASKS == {}
+
+# ---- independent review of Part 5 ----
+
+def test_sign_in_is_bound_to_the_browser_that_started_it(b):
+    rid = _grant(b, POSTING).json()["grant_request_id"]
+    req = b.get(f"/approve/{rid}").json()["sign_in"]                  # Maria's browser
+    other = TestClient(broker.app)                                     # another user agent
+    token = authenticate(MARIA, req["client_id"], req["state"], req["nonce"], "login")
+    r = other.post(f"/approve/{rid}/signed-in", json={"state": req["state"], "id_token": token})
+    assert r.status_code == 401
+    assert broker.PENDING[rid]["session"] is None
+
+def test_approval_is_bound_to_the_browser_that_signed_in(b):
+    rid = _grant(b, POSTING).json()["grant_request_id"]
+    session = _sign_in(b, rid).json()["approval_session"]
+    other = TestClient(broker.app)
+    assert other.post(f"/approve/{rid}", headers={"X-Approval-Session": session}).status_code == 401
+    assert broker.TASKS == {}
+
+def test_authentication_time_in_the_future_is_refused(b):
+    rid = _grant(b, POSTING).json()["grant_request_id"]
+    req = b.get(f"/approve/{rid}").json()["sign_in"]
+    token = _id_token(nonce=req["nonce"], auth_time=int(time.time()) + 10 ** 6)
+    r = b.post(f"/approve/{rid}/signed-in", json={"state": req["state"], "id_token": token})
+    assert r.status_code == 401
+
+def test_pending_sign_ins_are_bounded(b, monkeypatch):
+    monkeypatch.setattr(broker, "MAX_SIGN_INS", 5)
+    rids = [_grant(b, POSTING).json()["grant_request_id"] for _ in range(20)]
+    for rid in rids:
+        b.get(f"/approve/{rid}")
+    assert len(broker.SIGN_INS) <= 5
+    assert {v["rid"] for v in broker.SIGN_INS.values()} <= set(rids[15:])
+
+def test_calls_for_other_ids_do_not_push_out_a_persons_sign_in(b):
+    rid = _grant(b, POSTING).json()["grant_request_id"]
+    req = b.get(f"/approve/{rid}").json()["sign_in"]
+    noise = TestClient(broker.app)
+    for i in range(50):
+        noise.get(f"/approve/x{i}")
+    assert set(broker.SIGN_INS) == {req["state"]}
+    token = authenticate(MARIA, req["client_id"], req["state"], req["nonce"], "login")
+    r = b.post(f"/approve/{rid}/signed-in", json={"state": req["state"], "id_token": token})
+    assert r.status_code == 200
+
+def test_sign_ins_per_request_are_capped(b):
+    rid = _grant(b, POSTING).json()["grant_request_id"]
+    for _ in range(10):
+        b.get(f"/approve/{rid}")
+    assert len(broker.SIGN_INS) == broker.MAX_SIGN_INS_PER_REQUEST
+
+def test_the_broker_never_adopts_a_cookie_the_browser_offers(b):
+    rid = _grant(b, POSTING).json()["grant_request_id"]
+    chosen = TestClient(broker.app, cookies={"broker_ua": "chosen"})
+    r = chosen.get(f"/approve/{rid}")
+    assert r.cookies.get("broker_ua") not in (None, "chosen")
+    assert all(v["ua"] != "chosen" for v in broker.SIGN_INS.values())
+
+def test_phase0_limit_requester_can_play_the_person(b):
+    # Known Phase 0 limit, stated in the README: the mock IdP is a library
+    # any process can call, and the broker cannot tell who delivers its
+    # answer, so the requesting agent can sign in as Maria and obtain
+    # "human". With a production IdP that authenticates the person in their
+    # own browser and answers a redirect URI registered for the broker
+    # (Phase 1), this test must be changed to expect a refusal.
+    rid = _grant(b, POSTING).json()["grant_request_id"]
+    agent_as_browser = TestClient(broker.app)
+    req = agent_as_browser.get(f"/approve/{rid}").json()["sign_in"]
+    token = authenticate(MARIA, req["client_id"], req["state"], req["nonce"], "login")
+    session = agent_as_browser.post(f"/approve/{rid}/signed-in",
+                                    json={"state": req["state"], "id_token": token}).json()["approval_session"]
+    assert agent_as_browser.post(f"/approve/{rid}",
+                                 headers={"X-Approval-Session": session}).status_code == 200
+    r = b.post(f"/grant/{rid}/token", headers={"Authorization": f"Bearer {agent_token(AGENT)}"})
+    assert _claims(r.json()["access_token"])["task_basis"] == "human"

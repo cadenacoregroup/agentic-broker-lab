@@ -55,15 +55,17 @@ pytest                     # policy, broker and resource tests
 1. **Happy path** — agent declares `invoice_analysis`, receives a 10-minute
    read-only grant, calls the ERP. The response names the agent *and* the
    human it acted for. The same work is then run three more ways: with Maria
-   signing in at the broker (`human`), by the nightly scheduler (`schedule`),
+   signing in for the request, sent by the broker to the IdP (`human`), by
+   the nightly scheduler (`schedule`),
    and continued by a second agent through token exchange (same `txn`).
 2. **Boundaries** — undeclared task class: denied at the broker. Legitimate
    token used outside its scope: denied at the resource. A delegator without
-   the underlying right: denied by empty intersection. A token that only
-   names Maria cannot approve a held request.
+   the underlying right: denied by empty intersection. Only the IdP's answer
+   to the broker's own sign-in request can release a held request; a token
+   that only names Maria, and Maria's sign-in at the agent, are refused.
 3. **The irreversible verb** — `ledger_posting` parks as `pending_approval`;
-   only the delegating human, signing in at the broker for that request, can
-   release it; the agent collects a grant that is still scoped and
+   only the delegating human, signing in for that request through the
+   broker, can release it; the agent collects a grant that is still scoped and
    short-lived. The ERP accepts the posting because it matches the account
    and amount Maria approved, the token has not been used, and the task is
    `human`. The value alone is not an approval of the posting.
@@ -71,7 +73,7 @@ pytest                     # policy, broker and resource tests
 ## task_basis (called `initiated_by` in the paper)
 
 Every token the broker mints carries two claims from the Internet-Draft
-[draft-cadena-oauth-task-basis-00](https://datatracker.ietf.org/doc/draft-cadena-oauth-task-basis/00/):
+[draft-cadena-oauth-task-basis-01](https://datatracker.ietf.org/doc/draft-cadena-oauth-task-basis/01/):
 
 - `txn` identifies the task. The broker assigns it and keeps a record of the
   task: identifier, value, task authority and creation time (draft sections
@@ -96,22 +98,48 @@ paper describes, tagged `paper-v1.0`, the agent declared the value and
 
 How the broker determines the value (section 4.2):
 
-- `human`: the person signed in at the broker for this request. The agent
-  asks the broker to hold the request (`interact`, or any task class that
-  needs approval); the person signs in at `/approve/{id}` for that request,
-  sees what is asked, and approves; the agent then collects the token. A token
-  that only names the person is not enough: the sign-in must be made for
-  this request and after it started (section 4.2.1). The task is created
-  when the person approves, so the approval is part of creating it
-  (section 3.2).
+- `human`: the broker conducted a step with the person when it created the
+  task. The agent asks the broker to hold the request (`interact`, or any
+  task class that needs approval). The person opens `/approve/{id}`; the
+  broker sends them to the IdP with a state and a nonce of its own and asks
+  it to prompt, and binds the sign-in to that browser with a cookie. The
+  IdP's answer comes back to `/approve/{id}/signed-in` in the same browser;
+  only then does the broker show the request, and the person approves it.
+  The agent then collects the token, once, within the hold window. The task
+  is created when the person approves, so the approval is part of creating
+  it (section 3.2).
+- The broker relies on the IdP to authenticate the person. Section 4.2.1
+  counts the result only under four conditions: the IdP is not the
+  requester; the broker sent the person there for this request; the answer
+  comes back to the broker, bound to its request, not as something the
+  requester supplies; and it shows a prompt for this request. The broker
+  checks what it can see: its state, used once and in the same browser; its
+  nonce; an ID token addressed to the broker; and a prompt for this request
+  (an authentication time not earlier than the broker's request and not in
+  the future, and an arrangement that the IdP always prompts when asked,
+  `IDP_PROMPTS_WHEN_ASKED`). A token that only
+  names the person, a sign-in the person made at the agent or for another
+  request, and a signed approval that anyone delivers are not a human
+  interaction (section 4.2.1, Appendix B).
 - `schedule`: the requester is a scheduler the registry designates
   (`nightly-scheduler`, section 4.2.2).
 - `agent`: any other authenticated requester, including an agent acting on
   a standing delegation (section 4.2.3).
 
-In Phase 0 the demo script produces Maria's sign-in itself, because every
-process can use the mock IdP. The shape is the draft's; the assurance comes
-with a production identity provider in Phase 1.
+**Phase 0 limit.** The broker cannot tell who delivers the IdP's answer.
+The mock IdP is a library that any process can call, and the sign-in
+endpoints answer any caller, so a requesting agent can start the sign-in,
+sign in as Maria at the mock IdP and obtain `human` with no person involved
+(`test_phase0_limit_requester_can_play_the_person` shows it). The demo
+script plays Maria the same way. So in Phase 0 the first and third
+conditions are met only by how the flow is meant to be used, not enforced,
+and the prompt rests on the configured arrangement. They hold when the
+broker sends the person's own browser to a production IdP with an
+authorization request it builds (forcing a prompt), and receives the answer
+at a redirect URI registered for the broker, in that browser (Phase 1).
+Even then, software that drives the person's browser can obtain `human`
+(section 9.2), and an IdP that answers by cross-site POST needs the cookie
+set with `SameSite=None` and `Secure`.
 
 `/exchange` lets another agent continue a task (section 5). It is a
 continuation only if the presented token carries the task's `txn`, the task
@@ -125,9 +153,14 @@ the actor chain continues, the approved details carry over, and scope and
 lifetime cannot exceed the presented token's. The record names the task and
 token it came from.
 
-The ERP reads `task_basis` only from a token that also has `txn`, treats an
-absent or unknown value as not `human`, and uses it for one rule that only
-refuses: a ledger posting needs a `human` task (sections 6, 6.1). It records
+The ERP reads `task_basis` only from an issuer it trusts to assert this
+claim (`TASK_BASIS_TRUSTED_ISSUERS`, a decision separate from accepting the
+issuer's tokens) and only from a token that also has `txn`. It treats an
+absent or unknown value, or one from another issuer, as not `human`, and
+uses it for one rule that only refuses: a ledger posting needs a `human`
+task (sections 6, 6.1). "human" says a person took part in creating the
+task, not that they approved this posting (section 3.2); the approval the
+ERP checks is the approved details (section 6.2, first example). It records
 every access decision with the value and `txn` (section 8). The value is
 never an input to the grant computation in `broker/policy.py`.
 

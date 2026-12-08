@@ -41,14 +41,14 @@ def evaluate(agent_id: str, delegator: str, task_class: str) -> dict:
 
 def task_max_age(task_class: str):
     """Maximum task age in seconds for a task class, or None if not set.
-    A task past it cannot be continued (draft-cadena-oauth-task-basis-00,
+    A task past it cannot be continued (draft-cadena-oauth-task-basis-01,
     section 4.5)."""
     profile = _load("task_catalog.yaml")["task_classes"].get(task_class) or {}
     return profile.get("max_task_age_seconds")
 
 def is_scheduler(agent_id: str) -> bool:
     """Whether the registry designates this requester as a scheduler
-    (draft-cadena-oauth-task-basis-00, section 4.2.2)."""
+    (draft-cadena-oauth-task-basis-01, section 4.2.2)."""
     agent = _load("registry.yaml")["agents"].get(agent_id) or {}
     return agent.get("scheduler") is True
 

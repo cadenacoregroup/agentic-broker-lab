@@ -1,7 +1,7 @@
 """Mock ERP: the protected resource. Accepts ONLY broker-minted tokens —
 never raw IdP tokens. Deliberately dumb: validate, check scope, serve fakes.
 
-It reads task_basis as draft-cadena-oauth-task-basis-00 section 6 says, and
+It reads task_basis as draft-cadena-oauth-task-basis-01 section 6 says, and
 uses it only to refuse (section 6.1). Section numbers in comments are
 sections of that draft unless they say "paper"."""
 import json, math, os, sys, threading, time
@@ -16,7 +16,8 @@ from pydantic import BaseModel, ConfigDict, Field, StrictStr, ValidationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-from common.config import BROKER_SECRET, BROKER_ISSUER, ERP_AUDIENCE, AUDIT_LOG
+from common.config import (BROKER_SECRET, BROKER_ISSUER, ERP_AUDIENCE, AUDIT_LOG,
+                           TASK_BASIS_TRUSTED_ISSUERS)
 
 app = FastAPI(title="Mock ERP")
 KNOWN_VALUES = {"human", "schedule", "agent"}
@@ -27,10 +28,11 @@ class Refused(HTTPException):
     """A refusal that has already been written to the audit log."""
 
 def task_basis(claims: dict):
-    """The value as the resource may use it (section 6): only together with
-    txn, and only one of the values it knows. Anything else is None, which no
-    rule treats as "human"."""
-    if "txn" not in claims:
+    """The value as the resource may use it (section 6): only from an issuer
+    it trusts to assert this claim, only together with txn, and only one of
+    the values it knows. Anything else is None, which no rule treats as
+    "human"."""
+    if claims.get("iss") not in TASK_BASIS_TRUSTED_ISSUERS or "txn" not in claims:
         return None
     value = claims.get("task_basis")
     return value if value in KNOWN_VALUES else None
@@ -129,8 +131,10 @@ async def ledger(request: Request, authorization: str = Header(...)):
         _refuse(422, "; ".join(f"{'.'.join(str(p) for p in x['loc'])}: {x['msg']}"
                                for x in e.errors()), "/ledger", c)
     # The one rule that uses the value. It only refuses what the scope would
-    # otherwise allow (section 6.1): a posting cannot be undone, so it needs
-    # a task that a person took part in creating (example in section 6.2).
+    # otherwise allow (section 6.1): a posting cannot be undone, so it is
+    # refused unless the task is "human". "human" is not approval of this
+    # posting; the approval the ERP requires is checked next (section 6.2,
+    # first example; section 3.2).
     if task_basis(c) != "human":
         _refuse(403, "ledger posting needs task_basis 'human'", "/ledger", c)
     # The approval covers one posting: this account, this amount, once

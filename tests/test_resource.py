@@ -1,5 +1,5 @@
 """Resource tests: the ERP reads task_basis as
-draft-cadena-oauth-task-basis-00 section 6 says and uses it only to refuse."""
+draft-cadena-oauth-task-basis-01 section 6 says and uses it only to refuse."""
 import json, os, sys, time, uuid
 import jwt
 import pytest
@@ -134,3 +134,18 @@ def test_token_without_expiry_is_refused(e):
               "jti": "j", "scope": "erp/invoices:read", "txn": "t", "task_basis": "human"}
     token = jwt.encode(claims, BROKER_SECRET, algorithm="HS256")
     assert e.get("/invoices", headers={"Authorization": f"Bearer {token}"}).status_code == 401
+
+# ---- -01 section 6: trust in the issuer for this claim ----
+
+def test_value_from_an_issuer_not_trusted_for_the_claim_counts_as_absent(e, monkeypatch):
+    # The ERP still accepts the broker's tokens; it just no longer relies on
+    # their task_basis, so the posting is refused and the read shows no value.
+    monkeypatch.setattr(erp, "TASK_BASIS_TRUSTED_ISSUERS", set())
+    assert _post(e, _human_posting()).status_code == 403
+    r = e.get("/invoices", headers={"Authorization":
+                                    f"Bearer {_token('erp/invoices:read', txn='t1', task_basis='human')}"})
+    assert r.status_code == 200 and r.json()["served_to"]["task_basis"] is None
+
+def test_the_broker_is_trusted_for_the_claim():
+    from common.config import TASK_BASIS_TRUSTED_ISSUERS
+    assert TASK_BASIS_TRUSTED_ISSUERS == {BROKER_ISSUER}
